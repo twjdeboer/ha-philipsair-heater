@@ -1,0 +1,85 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Philips Air+ account",
+        "description": "Enter the email address of the Philips account you use in the Philips Air+ app. Philips will email you a one-time code.",
+        "data": { "email": "Email" }
+      },
+      "code": {
+        "title": "Enter the code",
+        "description": "Enter the code Philips sent to {email}.",
+        "data": { "code": "Code" }
+      },
+      "device": {
+        "title": "Choose your heater",
+        "data": { "device": "Device" }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach the Philips cloud. Try again later.",
+      "send_code_failed": "Philips could not send a code to this address. Check that it is the email of your Philips Air+ account.",
+      "invalid_code": "The code was not accepted. Request a new code and try again."
+    },
+    "abort": {
+      "already_configured": "This heater is already set up.",
+      "no_devices": "No devices were found on this Philips account. Add the heater in the Philips Air+ app first.",
+      "reauth_successful": "Logged in again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Heating switch",
+        "description": "Choose the mode the Heating switch uses when it turns the heater on. In Auto the heater regulates to its target temperature, so the target temperature works as a safety cap.",
+        "data": { "heating_preset": "Heating mode" }
+      }
+    }
+  },
+  "selector": {
+    "heating_preset": {
+      "options": {
+        "auto": "Auto (thermostat)",
+        "high": "High",
+        "low": "Low",
+        "medium": "Medium"
+      }
+    }
+  },
+  "entity": {
+    "climate": {
+      "heater": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "Auto",
+              "high": "High",
+              "low": "Low",
+              "medium": "Medium",
+              "ventilation": "Ventilation"
+            }
+          }
+        }
+      }
+    },
+    "switch": {
+      "heating": { "name": "Heating" },
+      "child_lock": { "name": "Child lock" },
+      "beep": { "name": "Beep" }
+    },
+    "sensor": {
+      "heating_level": {
+        "name": "Heating level",
+        "state": {
+          "off": "Off",
+          "idle": "Idle",
+          "fan": "Fan only",
+          "low": "Low",
+          "medium": "Medium",
+          "strong": "Strong"
+        }
+      },
+      "error_code": { "name": "Error code" }
+    }
+  }
+}

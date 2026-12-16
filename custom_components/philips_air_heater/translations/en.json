@@ -4,16 +4,22 @@
       "user": {
         "title": "Philips Air+ account",
         "description": "Enter the email address of the Philips account you use in the Philips Air+ app. Philips will email you a one-time code.",
-        "data": { "email": "Email" }
+        "data": {
+          "email": "Email"
+        }
       },
       "code": {
         "title": "Enter the code",
         "description": "Enter the code Philips sent to {email}.",
-        "data": { "code": "Code" }
+        "data": {
+          "code": "Code"
+        }
       },
       "device": {
         "title": "Choose your heater",
-        "data": { "device": "Device" }
+        "data": {
+          "device": "Device"
+        }
       }
     },
     "error": {
@@ -23,7 +29,7 @@
     },
     "abort": {
       "already_configured": "This heater is already set up.",
-      "no_devices": "No devices were found on this Philips account. Add the heater in the Philips Air+ app first.",
+      "no_devices": "No devices were found in either Philips Air+ cloud for this account. Check that the heater is added in the Philips Air+ app with this account, then enable debug logging for this integration and try again to see details in the Home Assistant log.",
       "reauth_successful": "Logged in again."
     }
   },
@@ -32,7 +38,9 @@
       "init": {
         "title": "Heating switch",
         "description": "Choose the mode the Heating switch uses when it turns the heater on. In Auto the heater regulates to its target temperature, so the target temperature works as a safety cap.",
-        "data": { "heating_preset": "Heating mode" }
+        "data": {
+          "heating_preset": "Heating mode"
+        }
       }
     }
   },
@@ -63,9 +71,15 @@
       }
     },
     "switch": {
-      "heating": { "name": "Heating" },
-      "child_lock": { "name": "Child lock" },
-      "beep": { "name": "Beep" }
+      "heating": {
+        "name": "Heating"
+      },
+      "child_lock": {
+        "name": "Child lock"
+      },
+      "beep": {
+        "name": "Beep"
+      }
     },
     "sensor": {
       "heating_level": {
@@ -79,7 +93,9 @@
           "strong": "Strong"
         }
       },
-      "error_code": { "name": "Error code" }
+      "error_code": {
+        "name": "Error code"
+      }
     }
   }
 }

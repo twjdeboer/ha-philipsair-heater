@@ -19,12 +19,13 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import json
 import logging
 import secrets
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import aiohttp
 
@@ -32,14 +33,24 @@ from .const import (
     API_DEVICES,
     API_SIGNATURE,
     API_USER_SELF,
+    BACKEND_MXCHIP,
+    BACKEND_VERSUNI,
     GIGYA_API_KEY,
     GIGYA_GET_IDS,
     GIGYA_OTP_LOGIN,
     GIGYA_OTP_SEND,
     HTTP_USER_AGENT,
+    MXCHIP_APP_ID,
+    MXCHIP_DEVICE_LIST,
+    MXCHIP_GET_TOKEN,
+    MXCHIP_HMAC_SECRET,
+    MXCHIP_MQTT_INFO,
+    MXCHIP_SERVER_TIME,
+    MXCHIP_USER_AGENT,
     OIDC_AUTHORIZE,
     OIDC_AUTHORIZE_CONTINUE,
     OIDC_CLIENT_ID,
+    OIDC_ISSUER,
     OIDC_REDIRECT_URI,
     OIDC_SCOPES,
     OIDC_TOKEN,
@@ -66,6 +77,7 @@ class TokenSet:
     access_token: str
     refresh_token: str | None
     expires_at: float  # unix timestamp
+    id_token: str | None = None
 
     @classmethod
     def from_response(cls, data: dict[str, Any], old_refresh: str | None = None) -> TokenSet:
@@ -83,7 +95,27 @@ class TokenSet:
             access_token=access,
             refresh_token=data.get("refresh_token") or old_refresh,
             expires_at=expires_at,
+            id_token=data.get("id_token"),
         )
+
+
+def jwt_claims(token: str | None) -> dict[str, Any]:
+    """Decode a JWT's payload without verifying it (only used to read ``sub``)."""
+    if not token or token.count(".") != 2:
+        return {}
+    payload = token.split(".")[1]
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def philips_user_id(sub: str | None) -> str | None:
+    """Philips account id in the ``PHILIPS:<uuid>`` form the MxChip API expects."""
+    if not sub:
+        return None
+    return sub if sub.startswith("PHILIPS:") else f"PHILIPS:{sub}"
 
 
 @dataclass
@@ -93,6 +125,7 @@ class CloudDevice:
     uuid: str
     name: str
     model: str
+    backend: str = BACKEND_VERSUNI
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
 
     @property
@@ -119,6 +152,15 @@ class CloudDevice:
             or ""
         )
         return cls(uuid=uuid, name=str(name), model=model, raw=data)
+
+    @classmethod
+    def from_mxchip(cls, data: dict[str, Any]) -> CloudDevice:
+        """Build from an MxChip device list entry."""
+        info = data.get("device_info") or {}
+        device_id = str(data.get("device_id") or info.get("device_id") or "")
+        name = info.get("name") or info.get("device_alias") or f"Philips {device_id[:8]}"
+        model = str(info.get("modelid") or info.get("type") or "")
+        return cls(uuid=device_id, name=str(name), model=model, backend=BACKEND_MXCHIP, raw=data)
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -284,6 +326,26 @@ class PhilipsCloudAuth:
 
         return TokenSet.from_response(data)
 
+    async def philips_user_id(self, tokens: TokenSet) -> str | None:
+        """Find the Philips account id: from the tokens, else the userinfo endpoint."""
+        for token in (tokens.id_token, tokens.access_token):
+            if user := philips_user_id(jwt_claims(token).get("sub")):
+                return user
+        try:
+            async with self._session.get(
+                f"{OIDC_ISSUER}/userinfo",
+                headers={"Authorization": f"Bearer {tokens.access_token}"},
+                timeout=_TIMEOUT,
+            ) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("userinfo returned HTTP %s", resp.status)
+                    return None
+                data = await _json(resp)
+        except (aiohttp.ClientError, PhilipsCloudError) as err:
+            _LOGGER.debug("userinfo failed: %s", err)
+            return None
+        return philips_user_id(data.get("sub") if isinstance(data, dict) else None)
+
     async def refresh(self, refresh_token: str) -> TokenSet:
         """Use the refresh token to get a new access token."""
         try:
@@ -372,6 +434,82 @@ class PhilipsCloudApi:
         devices = [CloudDevice.from_api(i) for i in items if isinstance(i, dict)]
         _LOGGER.debug("Cloud devices: %s", devices)
         return [d for d in devices if d.uuid]
+
+
+def mxchip_signature(timestamp: str, username: str, app_id: str = MXCHIP_APP_ID) -> str:
+    """Request signature for the MxChip token endpoint (double HMAC-SHA256)."""
+    params = f"app_id={app_id}&timestamp={timestamp}&username={quote(username, safe='')}"
+    first = hmac.new(MXCHIP_HMAC_SECRET.encode(), params.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(username.encode(), first.encode(), hashlib.sha256).hexdigest()
+
+
+class MxChipApi:
+    """The older Air+ cloud used by "v3" devices such as the CX5120 heater.
+
+    Requests are authorized with a token obtained by signing the Philips
+    account id; the token is valid for about a week.
+    """
+
+    def __init__(self, session: aiohttp.ClientSession, user_id: str) -> None:
+        """Initialize with the ``PHILIPS:<uuid>`` account id."""
+        self._session = session
+        self.user_id = philips_user_id(user_id) or user_id
+        self._token: str | None = None
+        self._token_exp = 0.0
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"User-Agent": MXCHIP_USER_AGENT, "Accept": "application/json"}
+
+    async def _call(self, method: str, url: str, **kwargs: Any) -> Any:
+        try:
+            async with self._session.request(method, url, timeout=_TIMEOUT, **kwargs) as resp:
+                status = resp.status
+                data = await _json(resp)
+        except aiohttp.ClientError as err:
+            raise PhilipsCloudError(f"Cannot reach Philips cloud ({url}): {err}") from err
+        meta = data.get("meta") if isinstance(data, dict) else None
+        if status in (401, 403):
+            raise PhilipsAuthError(f"Access denied by {url}: {meta}")
+        if status != 200 or not isinstance(meta, dict) or meta.get("code") != 0:
+            raise PhilipsCloudError(f"{url} failed: HTTP {status}, {meta}")
+        return data.get("data")
+
+    async def token(self) -> str:
+        """Return a valid API token, fetching a new one when needed."""
+        if self._token and self._token_exp - 300 > time.time():
+            return self._token
+        server_time = await self._call("GET", MXCHIP_SERVER_TIME, headers=self._headers)
+        timestamp = str(server_time["timestamp1"])
+        data = await self._call(
+            "POST",
+            MXCHIP_GET_TOKEN,
+            headers={**self._headers, "signature": mxchip_signature(timestamp, self.user_id)},
+            json={"timestamp": timestamp, "username": self.user_id, "app_id": MXCHIP_APP_ID},
+        )
+        self._token = str(data["token"])
+        self._token_exp = float(jwt_claims(self._token).get("exp") or time.time() + 86400)
+        return self._token
+
+    async def _authorized(self, method: str, url: str, **kwargs: Any) -> Any:
+        headers = {**self._headers, "Authorization": f"jwt {await self.token()}"}
+        return await self._call(method, url, headers=headers, **kwargs)
+
+    async def devices(self) -> list[CloudDevice]:
+        """Devices bound to the account."""
+        data = await self._authorized("GET", MXCHIP_DEVICE_LIST)
+        devices = [CloudDevice.from_mxchip(d) for d in (data or []) if isinstance(d, dict)]
+        _LOGGER.debug("MxChip devices: %s", devices)
+        return [d for d in devices if d.uuid]
+
+    async def mqtt_info(self, device_id: str) -> dict[str, Any]:
+        """Pre-signed MQTT connection info for one device (valid about an hour)."""
+        data = await self._authorized("POST", MXCHIP_MQTT_INFO, json={"device_id": [device_id]})
+        infos = (data or {}).get("mqttinfos") or []
+        for info in infos:
+            if isinstance(info, dict) and info.get("device_id") in (device_id, None):
+                return info
+        raise PhilipsCloudError(f"No MQTT info returned for device {device_id}")
 
 
 def mqtt_client_id(user_id: str, device_uuid: str) -> str:

@@ -51,6 +51,20 @@ MQTT_AUTHORIZER: Final = "CustomAuthorizer"
 TOPIC_TO_DEVICE: Final = "da_ctrl/{device_id}/to_ncp"
 TOPIC_FROM_DEVICE: Final = "da_ctrl/{device_id}/from_ncp"
 
+# Older "MxChip / FogCloud" cloud used by v3 devices (AC3737, CX5120 heater).
+# Devices on it are controlled through AWS IoT device shadows.
+MXCHIP_API_BASE: Final = "https://www.api.air.philips.com"
+MXCHIP_SERVER_TIME: Final = f"{MXCHIP_API_BASE}/device/serverTime/"
+MXCHIP_GET_TOKEN: Final = f"{MXCHIP_API_BASE}/enduser/v2/getToken/"
+MXCHIP_DEVICE_LIST: Final = f"{MXCHIP_API_BASE}/enduser/deviceList/"
+MXCHIP_MQTT_INFO: Final = f"{MXCHIP_API_BASE}/enduser/v2/mqttInfo/"
+MXCHIP_APP_ID: Final = "9fd505fa9c7111e9a1e3061302926720"
+MXCHIP_HMAC_SECRET: Final = "a_zagf9sb2dpbiImtycwibgfzd6nksd65m"
+MXCHIP_USER_AGENT: Final = "MxChip&Fog&Hyj#com.philips.ph.homecare#_v3.16.1"
+
+BACKEND_VERSUNI: Final = "versuni"
+BACKEND_MXCHIP: Final = "mxchip"
+
 PORT_STATUS: Final = "Status"
 PORT_CONTROL: Final = "Control"
 PORT_CONFIG: Final = "Config"
@@ -66,6 +80,9 @@ CONF_USER_ID: Final = "user_id"
 CONF_DEVICE_UUID: Final = "device_uuid"
 CONF_DEVICE_NAME: Final = "device_name"
 CONF_DEVICE_MODEL: Final = "device_model"
+CONF_BACKEND: Final = "backend"
+# Philips account id ("PHILIPS:<uuid>"), used to sign MxChip API requests
+CONF_PHILIPS_USER_ID: Final = "philips_user_id"
 
 # Option: which heating preset the "Heating" switch turns on
 CONF_HEATING_PRESET: Final = "heating_preset"
@@ -74,7 +91,9 @@ CONF_HEATING_PRESET: Final = "heating_preset"
 # Timing
 # ---------------------------------------------------------------------------
 
-STATUS_POLL_INTERVAL: Final = timedelta(seconds=60)
+STATUS_POLL_INTERVAL: Final = timedelta(seconds=120)
+# Pre-signed MxChip MQTT URLs are valid for about an hour
+MXCHIP_RECONNECT_AFTER: Final = timedelta(minutes=50)
 MAINTENANCE_INTERVAL: Final = timedelta(minutes=5)
 TOKEN_REFRESH_MARGIN: Final = timedelta(minutes=15)
 # Mark entities unavailable if nothing was heard from the device for this long

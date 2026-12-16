@@ -7,6 +7,10 @@ philips-airplus-homeassistant, licensed under the MIT License:
   Copyright (c) 2025-2026 ShorMeneses (https://github.com/ShorMeneses/philips-airplus-homeassistant)
   Portions copyright (c) 2026 Markus Stephany
 
+Portions (MxChip cloud API and device shadow control) are based on
+node-red-contrib-philips-airplus, licensed under the MIT License:
+  Copyright (c) 2025 Krzysztof Wesolowski
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

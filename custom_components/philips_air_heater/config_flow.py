@@ -23,6 +23,7 @@ import voluptuous as vol
 
 from .api import (
     CloudDevice,
+    MxChipApi,
     PhilipsAuthError,
     PhilipsCloudApi,
     PhilipsCloudAuth,
@@ -31,10 +32,12 @@ from .api import (
 )
 from .const import (
     CONF_ACCESS_TOKEN,
+    CONF_BACKEND,
     CONF_DEVICE_MODEL,
     CONF_DEVICE_NAME,
     CONF_DEVICE_UUID,
     CONF_HEATING_PRESET,
+    CONF_PHILIPS_USER_ID,
     CONF_REFRESH_TOKEN,
     CONF_TOKEN_EXPIRES_AT,
     CONF_USER_ID,
@@ -59,6 +62,7 @@ class PhilipsHeaterConfigFlow(ConfigFlow, domain=DOMAIN):
         self._vtoken: str | None = None
         self._tokens: TokenSet | None = None
         self._user_id: str | None = None
+        self._philips_user_id: str | None = None
         self._devices: list[CloudDevice] = []
 
     @staticmethod
@@ -99,13 +103,11 @@ class PhilipsHeaterConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             assert self._email and self._vtoken
             session = async_get_clientsession(self.hass)
+            auth = PhilipsCloudAuth(session)
             try:
-                self._tokens = await PhilipsCloudAuth(session).login_with_code(
+                self._tokens = await auth.login_with_code(
                     self._email, user_input[CONF_CODE], self._vtoken
                 )
-                api = PhilipsCloudApi(session, self._tokens.access_token)
-                self._user_id = await api.user_id()
-                self._devices = await api.devices()
             except PhilipsAuthError as err:
                 _LOGGER.warning("Login failed: %s", err)
                 errors["base"] = "invalid_code"
@@ -113,6 +115,8 @@ class PhilipsHeaterConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.warning("Cannot reach Philips: %s", err)
                 errors["base"] = "cannot_connect"
             else:
+                self._philips_user_id = await auth.philips_user_id(self._tokens)
+                self._devices = await self._async_discover(session)
                 if self.source == "reauth":
                     return self._finish_reauth()
                 if not self._devices:
@@ -126,13 +130,48 @@ class PhilipsHeaterConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders={"email": self._email or ""},
         )
 
+    async def _async_discover(self, session: Any) -> list[CloudDevice]:
+        """List devices in both Philips Air+ clouds.
+
+        Newer devices live in the Versuni cloud; "v3" devices such as the
+        CX5120 heater live in the older MxChip cloud.
+        """
+        assert self._tokens
+        devices: list[CloudDevice] = []
+        api = PhilipsCloudApi(session, self._tokens.access_token)
+        try:
+            self._user_id = await api.user_id()
+            found = await api.devices()
+            _LOGGER.debug("Versuni cloud: %d device(s)", len(found))
+            devices.extend(found)
+        except PhilipsCloudError as err:
+            _LOGGER.warning("Listing devices in the Versuni cloud failed: %s", err)
+
+        if self._philips_user_id:
+            try:
+                found = await MxChipApi(session, self._philips_user_id).devices()
+                _LOGGER.debug("MxChip cloud: %d device(s)", len(found))
+                devices.extend(found)
+            except PhilipsCloudError as err:
+                _LOGGER.warning("Listing devices in the MxChip cloud failed: %s", err)
+        else:
+            _LOGGER.warning(
+                "Could not determine the Philips account id; skipping the MxChip cloud"
+            )
+        if not devices:
+            _LOGGER.warning(
+                "No devices found in either Philips cloud (account id known: %s)",
+                bool(self._philips_user_id),
+            )
+        return devices
+
     async def async_step_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Pick the heater."""
         if user_input is not None:
             device = next(d for d in self._devices if d.uuid == user_input[CONF_DEVICE])
             await self.async_set_unique_id(device.uuid)
             self._abort_if_unique_id_configured()
-            assert self._tokens and self._user_id
+            assert self._tokens
             return self.async_create_entry(
                 title=device.name,
                 data={
@@ -141,6 +180,8 @@ class PhilipsHeaterConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_REFRESH_TOKEN: self._tokens.refresh_token,
                     CONF_TOKEN_EXPIRES_AT: self._tokens.expires_at,
                     CONF_USER_ID: self._user_id,
+                    CONF_PHILIPS_USER_ID: self._philips_user_id,
+                    CONF_BACKEND: device.backend,
                     CONF_DEVICE_UUID: device.uuid,
                     CONF_DEVICE_NAME: device.name,
                     CONF_DEVICE_MODEL: device.model,
@@ -181,7 +222,9 @@ class PhilipsHeaterConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_ACCESS_TOKEN: self._tokens.access_token,
                 CONF_REFRESH_TOKEN: self._tokens.refresh_token,
                 CONF_TOKEN_EXPIRES_AT: self._tokens.expires_at,
-                CONF_USER_ID: self._user_id,
+                CONF_USER_ID: self._user_id or entry.data.get(CONF_USER_ID),
+                CONF_PHILIPS_USER_ID: self._philips_user_id
+                or entry.data.get(CONF_PHILIPS_USER_ID),
             },
         )
 

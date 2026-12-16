@@ -78,3 +78,109 @@ def test_token_set() -> None:
     tokens = TokenSet.from_response({"access_token": "a", "expires_in": 60}, old_refresh="r")
     assert tokens.refresh_token == "r"
     assert tokens.access_token == "a"
+
+
+# --- MxChip cloud / shadow -------------------------------------------------
+
+import asyncio  # noqa: E402
+import base64  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from custom_components.philips_air_heater.api import (  # noqa: E402
+    jwt_claims,
+    mxchip_signature,
+    philips_user_id,
+)
+from custom_components.philips_air_heater.mqtt import (  # noqa: E402
+    ShadowLink,
+    ncp_properties,
+    shadow_reported,
+)
+
+
+def test_mxchip_signature_matches_app_capture() -> None:
+    # Values captured from the Air+ app (node-red-contrib-philips-airplus docs)
+    assert (
+        mxchip_signature("1767670901", "ahc:id=5790965ee892b099963b9937a45f4510")
+        == "1dd7def42a90e33a71b58037273400c73799b379bdeaa298aada4192962103a0"
+    )
+
+
+def test_philips_user_id_from_jwt() -> None:
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": "abc-123"}).encode()).rstrip(b"=")
+    token = f"x.{payload.decode()}.y"
+    assert jwt_claims(token)["sub"] == "abc-123"
+    assert philips_user_id("abc-123") == "PHILIPS:abc-123"
+    assert philips_user_id("PHILIPS:abc-123") == "PHILIPS:abc-123"
+    assert jwt_claims("not-a-jwt") == {}
+
+
+def test_cloud_device_from_mxchip_sample() -> None:
+    # Shape documented from the app's /enduser/deviceList/ response
+    dev = CloudDevice.from_mxchip(
+        {
+            "device_id": "99d5086d8f9f11eeb22913de1077e90c",
+            "device_info": {"name": "Bedroom", "modelid": "CX5120/11", "type": "Apollo"},
+        }
+    )
+    assert dev.uuid == "99d5086d8f9f11eeb22913de1077e90c"
+    assert dev.name == "Bedroom"
+    assert dev.model == "CX5120/11"
+    assert dev.backend == "mxchip"
+
+
+def test_shadow_reported() -> None:
+    msg = {"state": {"reported": {"D03102": 1}, "desired": {"D03102": 0}}}
+    assert shadow_reported("$aws/things/x/shadow/get/accepted", msg) == {"D03102": 1}
+    assert shadow_reported("$aws/things/x/shadow/update/accepted", msg) == {"D03102": 1}
+    docs = {"current": {"state": {"reported": {"D03224": 201}}}}
+    assert shadow_reported("$aws/things/x/shadow/update/documents", docs) == {"D03224": 201}
+    # delta holds desired changes, not device state
+    assert shadow_reported("$aws/things/x/shadow/update/delta", {"state": {"D03102": 1}}) == {}
+
+
+def test_ncp_properties_prefixes_other_ports() -> None:
+    msg = {
+        "data": [
+            {"portName": "Status", "properties": {"D03102": 1}},
+            {"portName": "filtRd", "properties": {"D0540E": 10}},
+        ]
+    }
+    assert ncp_properties(msg) == {"D03102": 1, "filtRd.D0540E": 10}
+
+
+def test_values_as_strings_and_fan_variant() -> None:
+    data = {"D03102": "1", "D0310A": "3", "D0310C": "65", "D03224": "212", "D0313F": "67"}
+    assert CX5120.is_on(data)
+    assert CX5120.preset_for(data) == "high"
+    assert CX5120.room_temperature(data) == 21.2
+    assert CX5120.level_for(data) == "medium"
+    assert CX5120.preset_for({"D03102": 1, "D0310A": 1, "D0310C": 127}) == "ventilation"
+
+
+async def test_shadow_link_messages_and_commands() -> None:
+    received: list[dict] = []
+    link = ShadowLink(asyncio.get_running_loop(), "dev1", received.append, lambda c: None)
+    published: list[tuple[str, str]] = []
+    link._publish = lambda topic, payload: published.append((topic, payload)) or True  # type: ignore[method-assign]
+
+    assert link.set_properties({"D03102": 1})
+    topic, payload = published[-1]
+    assert topic == "$aws/things/dev1/shadow/update"
+    body = json.loads(payload)
+    assert body["state"] == {"desired": {"D03102": 1}}
+    assert body["clientToken"]
+
+    link.request_status()
+    assert published[-1] == ("$aws/things/dev1/shadow/get", "{}")
+
+    client = object()
+    link._client = client  # type: ignore[assignment]
+    msg = SimpleNamespace(
+        topic="$aws/things/dev1/shadow/get/accepted",
+        payload=json.dumps({"state": {"reported": {"D03102": 1, "D03224": 205}}}).encode(),
+    )
+    link._on_message(client, None, msg)  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    assert received == [{"D03102": 1, "D03224": 205}]
+    assert "$aws/things/dev1/shadow/update/accepted" in link._subscriptions()

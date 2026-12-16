@@ -1,9 +1,17 @@
-"""MQTT-over-WebSocket link to a Philips Air+ device through the Versuni cloud.
+"""MQTT-over-WebSocket links to Philips Air+ devices.
 
-The Air+ app talks to the device through AWS IoT. It publishes NCP commands to
-``da_ctrl/<device>/to_ncp`` and receives port data on
-``da_ctrl/<device>/from_ncp``. The connection is authorized by a custom AWS IoT
-authorizer that checks the OAuth access token and a signature from the REST API.
+Philips runs two Air+ clouds, and a device lives on one of them:
+
+* **Versuni** (newer devices, e.g. AC0650/AC1715): NCP commands are published
+  to ``da_ctrl/<device>/to_ncp`` and port data arrives on
+  ``da_ctrl/<device>/from_ncp``. The connection is authorized by a custom AWS
+  IoT authorizer that checks the OAuth access token and a signature.
+* **MxChip** ("v3" devices, e.g. AC3737 and the CX5120 heater): standard AWS IoT
+  device shadows. Writes go to ``state.desired`` and the device answers in
+  ``state.reported``. The connection uses a pre-signed WebSocket URL that is
+  valid for about an hour.
+
+Both links hand the integration a flat ``{property id: value}`` dict.
 
 paho-mqtt runs its network loop in its own thread. Every callback into the
 integration therefore goes through ``loop.call_soon_threadsafe``.
@@ -21,6 +29,8 @@ import secrets
 import ssl
 import threading
 from typing import Any
+from urllib.parse import urlparse
+import uuid
 
 import paho.mqtt.client as mqtt
 
@@ -30,16 +40,26 @@ from .const import (
     MQTT_KEEPALIVE,
     MQTT_PATH,
     MQTT_PORT,
+    PORT_CONFIG,
     PORT_CONTROL,
+    PORT_STATUS,
     TOPIC_FROM_DEVICE,
     TOPIC_TO_DEVICE,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
+PropertiesCallback = Callable[[dict[str, Any]], None]
+ConnectionCallback = Callable[[bool], None]
+
+
+# ---------------------------------------------------------------------------
+# Message helpers
+# ---------------------------------------------------------------------------
+
 
 def build_command(command: str, port: str, properties: dict[str, Any]) -> str:
-    """Build an NCP command as sent by the Air+ app."""
+    """Build an NCP command as sent by the Air+ app (Versuni cloud)."""
     return json.dumps(
         {
             "cid": secrets.token_hex(4),
@@ -71,7 +91,7 @@ def split_payload(payload: str) -> list[dict[str, Any]]:
 
 
 def extract_port_data(message: dict[str, Any]) -> list[tuple[str | None, dict[str, Any]]]:
-    """Return (port name, properties) pairs found in a device message."""
+    """Return (port name, properties) pairs found in a Versuni device message."""
     data = message.get("data")
     items: list[Any]
     if isinstance(data, list):
@@ -90,25 +110,49 @@ def extract_port_data(message: dict[str, Any]) -> list[tuple[str | None, dict[st
     return result
 
 
-class PhilipsMqttLink:
-    """One MQTT connection for one device."""
+def ncp_properties(message: dict[str, Any]) -> dict[str, Any]:
+    """Flatten a Versuni message into properties.
+
+    Status/Config/Control data is merged as-is; other ports are prefixed with
+    their name so they cannot overwrite status values.
+    """
+    out: dict[str, Any] = {}
+    for port, props in extract_port_data(message):
+        if port in (None, PORT_STATUS, PORT_CONFIG, PORT_CONTROL):
+            out.update(props)
+        else:
+            out.update({f"{port}.{k}": v for k, v in props.items()})
+    return out
+
+
+def shadow_reported(topic: str, message: dict[str, Any]) -> dict[str, Any]:
+    """Reported properties from an AWS IoT shadow message, if any."""
+    if topic.endswith("/get/accepted") or topic.endswith("/update/accepted"):
+        reported = (message.get("state") or {}).get("reported")
+        return reported if isinstance(reported, dict) else {}
+    if topic.endswith("/update/documents"):
+        reported = ((message.get("current") or {}).get("state") or {}).get("reported")
+        return reported if isinstance(reported, dict) else {}
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Links
+# ---------------------------------------------------------------------------
+
+
+class _MqttLink:
+    """paho plumbing shared by both clouds."""
 
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
-        device_mqtt_id: str,
-        client_id: str,
-        on_message: Callable[[dict[str, Any]], None],
-        on_connection: Callable[[bool], None],
+        on_properties: PropertiesCallback,
+        on_connection: ConnectionCallback,
     ) -> None:
-        """Initialize. Callbacks are invoked in the event loop."""
         self._loop = loop
-        self._device = device_mqtt_id
-        self._client_id = client_id
-        self._on_message_cb = on_message
+        self._on_properties_cb = on_properties
         self._on_connection_cb = on_connection
-        self._topic_out = TOPIC_TO_DEVICE.format(device_id=device_mqtt_id)
-        self._topic_in = TOPIC_FROM_DEVICE.format(device_id=device_mqtt_id)
         self._client: mqtt.Client | None = None
         self._lock = threading.Lock()
         self._connected = threading.Event()
@@ -119,6 +163,21 @@ class PhilipsMqttLink:
         """Return True if connected to the broker."""
         return self._connected.is_set()
 
+    # subclasses implement these
+    def _subscriptions(self) -> list[str]:
+        raise NotImplementedError
+
+    def _properties_from(self, topic: str, message: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def request_status(self) -> bool:
+        """Ask the device to report its state."""
+        raise NotImplementedError
+
+    def set_properties(self, properties: dict[str, Any]) -> bool:
+        """Write properties to the device."""
+        raise NotImplementedError
+
     # -- paho callbacks (network thread) ------------------------------------
 
     def _on_connect(self, client: mqtt.Client, userdata: Any, flags: Any, reason: Any, props: Any = None) -> None:
@@ -127,8 +186,9 @@ class PhilipsMqttLink:
         if getattr(reason, "is_failure", False) or (isinstance(reason, int) and reason != 0):
             _LOGGER.warning("MQTT connection refused: %s", reason)
             return
-        _LOGGER.debug("MQTT connected, subscribing to %s", self._topic_in)
-        client.subscribe(self._topic_in, qos=0)
+        for topic in self._subscriptions():
+            _LOGGER.debug("MQTT subscribe %s", topic)
+            client.subscribe(topic, qos=1)
         self._connected.set()
         self._loop.call_soon_threadsafe(self._on_connection_cb, True)
 
@@ -147,36 +207,34 @@ class PhilipsMqttLink:
         try:
             messages = split_payload(msg.payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as err:
-            _LOGGER.debug("Ignoring undecodable MQTT payload: %s", err)
+            _LOGGER.debug("Ignoring undecodable MQTT payload on %s: %s", msg.topic, err)
             return
         for message in messages:
-            _LOGGER.debug("MQTT message: %s", message)
-            self._loop.call_soon_threadsafe(self._on_message_cb, message)
+            _LOGGER.debug("MQTT %s: %s", msg.topic, message)
+            props = self._properties_from(msg.topic, message)
+            if props:
+                self._loop.call_soon_threadsafe(self._on_properties_cb, props)
 
     # -- blocking operations (run in executor) ------------------------------
 
-    def connect(self, access_token: str, signature: str, timeout: float = 20.0) -> bool:
-        """Connect (blocking). Returns True once subscribed."""
+    def _connect(
+        self,
+        host: str,
+        path: str,
+        client_id: str,
+        headers: dict[str, str] | None,
+        timeout: float,
+    ) -> bool:
         with self._lock:
             self._teardown()
             self._closing = False
             client = mqtt.Client(
                 callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-                client_id=self._client_id,
+                client_id=client_id,
                 transport="websockets",
                 protocol=mqtt.MQTTv311,
             )
-            client.ws_set_options(
-                path=MQTT_PATH,
-                headers={
-                    "x-amz-customauthorizer-name": MQTT_AUTHORIZER,
-                    "x-amz-customauthorizer-signature": signature,
-                    "tenant": "da",
-                    "content-type": "application/json",
-                    "token-header": f"Bearer {access_token.strip()}",
-                    "Sec-WebSocket-Protocol": "mqtt",
-                },
-            )
+            client.ws_set_options(path=path, headers=headers)
             client.tls_set(cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
             # Reconnecting needs fresh credentials, which the coordinator
             # handles; keep paho's own retries slow so they do not interfere.
@@ -186,16 +244,16 @@ class PhilipsMqttLink:
             client.on_message = self._on_message
             self._client = client
             try:
-                client.connect(MQTT_HOST, MQTT_PORT, keepalive=MQTT_KEEPALIVE)
+                client.connect(host, MQTT_PORT, keepalive=MQTT_KEEPALIVE)
             except (OSError, ssl.SSLError, ValueError) as err:
-                _LOGGER.warning("MQTT connect to %s failed: %s", MQTT_HOST, err)
+                _LOGGER.warning("MQTT connect to %s failed: %s", host, err)
                 self._client = None
                 return False
             client.loop_start()
 
         if self._connected.wait(timeout):
             return True
-        _LOGGER.warning("MQTT connection not established within %ss", timeout)
+        _LOGGER.warning("MQTT connection to %s not established within %ss", host, timeout)
         with self._lock:
             self._teardown()
         return False
@@ -216,22 +274,110 @@ class PhilipsMqttLink:
         with contextlib.suppress(Exception):
             client.loop_stop()
 
-    # -- publishing (thread-safe, non-blocking) -----------------------------
-
-    def publish_command(self, command: str, port: str, properties: dict[str, Any]) -> bool:
-        """Publish an NCP command."""
+    def _publish(self, topic: str, payload: str) -> bool:
         client = self._client
         if client is None or not self._connected.is_set():
             return False
-        payload = build_command(command, port, properties)
-        _LOGGER.debug("MQTT publish %s: %s", self._topic_out, payload)
-        result = client.publish(self._topic_out, payload, qos=1)
-        return result.rc == mqtt.MQTT_ERR_SUCCESS
+        _LOGGER.debug("MQTT publish %s: %s", topic, payload)
+        return client.publish(topic, payload, qos=1).rc == mqtt.MQTT_ERR_SUCCESS
 
-    def request_port(self, port: str) -> bool:
-        """Ask the device to report a port's properties."""
-        return self.publish_command("getPort", port, {})
+
+class VersuniLink(_MqttLink):
+    """Versuni cloud: NCP commands over custom-authorizer MQTT."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        device_mqtt_id: str,
+        client_id: str,
+        on_properties: PropertiesCallback,
+        on_connection: ConnectionCallback,
+    ) -> None:
+        """Initialize."""
+        super().__init__(loop, on_properties, on_connection)
+        self._client_id = client_id
+        self._topic_out = TOPIC_TO_DEVICE.format(device_id=device_mqtt_id)
+        self._topic_in = TOPIC_FROM_DEVICE.format(device_id=device_mqtt_id)
+
+    def connect(self, access_token: str, signature: str, timeout: float = 20.0) -> bool:
+        """Connect (blocking)."""
+        headers = {
+            "x-amz-customauthorizer-name": MQTT_AUTHORIZER,
+            "x-amz-customauthorizer-signature": signature,
+            "tenant": "da",
+            "content-type": "application/json",
+            "token-header": f"Bearer {access_token.strip()}",
+            "Sec-WebSocket-Protocol": "mqtt",
+        }
+        return self._connect(MQTT_HOST, MQTT_PATH, self._client_id, headers, timeout)
+
+    def _subscriptions(self) -> list[str]:
+        return [self._topic_in]
+
+    def _properties_from(self, topic: str, message: dict[str, Any]) -> dict[str, Any]:
+        return ncp_properties(message)
+
+    def request_status(self) -> bool:
+        """Ask for the Status and Config ports."""
+        ok = self._publish(self._topic_out, build_command("getPort", PORT_STATUS, {}))
+        self._publish(self._topic_out, build_command("getPort", PORT_CONFIG, {}))
+        return ok
 
     def set_properties(self, properties: dict[str, Any]) -> bool:
-        """Write properties to the device's Control port."""
-        return self.publish_command("setPort", PORT_CONTROL, properties)
+        """Write properties to the Control port."""
+        return self._publish(self._topic_out, build_command("setPort", PORT_CONTROL, properties))
+
+
+class ShadowLink(_MqttLink):
+    """MxChip cloud: AWS IoT device shadow over a pre-signed WebSocket URL."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        thing_name: str,
+        on_properties: PropertiesCallback,
+        on_connection: ConnectionCallback,
+    ) -> None:
+        """Initialize."""
+        super().__init__(loop, on_properties, on_connection)
+        self._base = f"$aws/things/{thing_name}/shadow"
+
+    def connect(self, mqtt_info: dict[str, Any], timeout: float = 20.0) -> bool:
+        """Connect (blocking) with the info returned by the mqttInfo API."""
+        url = urlparse(str(mqtt_info.get("host") or ""))
+        host = mqtt_info.get("endpoint") or url.hostname
+        path = mqtt_info.get("path") or (url.path + (f"?{url.query}" if url.query else ""))
+        client_id = mqtt_info.get("client_id") or f"ha-{uuid.uuid4().hex}"
+        if not host or not path:
+            _LOGGER.warning("Incomplete MQTT info: %s", list(mqtt_info))
+            return False
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return self._connect(str(host), str(path), str(client_id), None, timeout)
+
+    def _subscriptions(self) -> list[str]:
+        return [
+            f"{self._base}/get/accepted",
+            f"{self._base}/get/rejected",
+            f"{self._base}/update/accepted",
+            f"{self._base}/update/rejected",
+            f"{self._base}/update/documents",
+        ]
+
+    def _properties_from(self, topic: str, message: dict[str, Any]) -> dict[str, Any]:
+        if topic.endswith("/rejected"):
+            _LOGGER.warning("Shadow request rejected on %s: %s", topic, message)
+            return {}
+        return shadow_reported(topic, message)
+
+    def request_status(self) -> bool:
+        """Ask for the shadow document (the device also answers with a fresh report)."""
+        return self._publish(f"{self._base}/get", "{}")
+
+    def set_properties(self, properties: dict[str, Any]) -> bool:
+        """Write desired properties to the shadow."""
+        payload = json.dumps(
+            {"state": {"desired": properties}, "clientToken": uuid.uuid4().hex},
+            separators=(",", ":"),
+        )
+        return self._publish(f"{self._base}/update", payload)

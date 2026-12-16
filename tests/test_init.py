@@ -38,12 +38,12 @@ async def test_setup_and_state(hass: HomeAssistant, config_entry, fake_link, moc
     assert config_entry.state is ConfigEntryState.LOADED
     assert link.device_mqtt_id == f"da-{config_entry.unique_id}"
     assert link.client_id.endswith("_ha")
-    assert "Status" in link.requested
+    assert link.status_requests >= 1
 
     # Nothing heard yet -> unavailable
     assert hass.states.get(CLIMATE).state == "unavailable"
 
-    link.on_message(status_message(**OFF_STATUS))
+    link.on_properties(status_message(**OFF_STATUS))
     await hass.async_block_till_done()
     state = hass.states.get(CLIMATE)
     assert state.state == HVACMode.OFF
@@ -56,7 +56,7 @@ async def test_setup_and_state(hass: HomeAssistant, config_entry, fake_link, moc
     # child lock not reported by this device -> unavailable
     assert hass.states.get("switch.living_room_heater_child_lock").state == "unavailable"
 
-    link.on_message(status_message(D03102=1, D0310C=65, D0313F=65))
+    link.on_properties(status_message(D03102=1, D0310C=65, D0313F=65))
     await hass.async_block_till_done()
     state = hass.states.get(CLIMATE)
     assert state.state == HVACMode.HEAT
@@ -71,7 +71,7 @@ async def test_setup_and_state(hass: HomeAssistant, config_entry, fake_link, moc
 
 async def test_climate_commands(hass: HomeAssistant, config_entry, fake_link, mock_cloud_api) -> None:
     link = await _setup(hass, config_entry, fake_link)
-    link.on_message(status_message(**OFF_STATUS))
+    link.on_properties(status_message(**OFF_STATUS))
     await hass.async_block_till_done()
 
     await hass.services.async_call(
@@ -101,7 +101,7 @@ async def test_climate_commands(hass: HomeAssistant, config_entry, fake_link, mo
 
 async def test_heating_switch_uses_option(hass: HomeAssistant, config_entry, fake_link, mock_cloud_api) -> None:
     link = await _setup(hass, config_entry, fake_link)
-    link.on_message(status_message(**OFF_STATUS))
+    link.on_properties(status_message(**OFF_STATUS))
     await hass.async_block_till_done()
 
     await hass.services.async_call("switch", "turn_on", {ATTR_ENTITY_ID: HEATING}, blocking=True)
@@ -126,7 +126,7 @@ async def test_generic_hygrostat_drives_heater(
 ) -> None:
     """The humidity logic lives in HA's Generic Hygrostat, not in this integration."""
     link = await _setup(hass, config_entry, fake_link)
-    link.on_message(status_message(**OFF_STATUS))
+    link.on_properties(status_message(**OFF_STATUS))
     await hass.async_block_till_done()
 
     hass.states.async_set("sensor.bathroom_humidity", "60", {"unit_of_measurement": "%"})
@@ -170,7 +170,7 @@ async def test_reconnect_after_disconnect(
     from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
     link = await _setup(hass, config_entry, fake_link)
-    link.on_message(status_message(**OFF_STATUS))
+    link.on_properties(status_message(**OFF_STATUS))
     link.connected = False
     link.on_connection(False)
     await hass.async_block_till_done()
@@ -179,3 +179,41 @@ async def test_reconnect_after_disconnect(
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=10))
     await hass.async_block_till_done()
     assert link.connected
+
+
+async def test_mxchip_backend(
+    hass: HomeAssistant, mxchip_entry, fake_link, mock_cloud_api, mock_mxchip_api, freezer
+) -> None:
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    config_entry = mxchip_entry
+    link = await _setup(hass, config_entry, fake_link)
+    assert config_entry.state is ConfigEntryState.LOADED
+    # MxChip things are addressed by the bare device id
+    assert link.device_mqtt_id == config_entry.unique_id
+    assert link.connect_args[0]["host"].startswith("wss://")
+    mock_cloud_api.assert_not_called()  # no Versuni signature needed
+
+    link.on_properties({"D03102": 1, "D0310A": "3", "D0310C": 66, "D03224": 190, "connected": True})
+    await hass.async_block_till_done()
+    assert hass.states.get(CLIMATE).state == HVACMode.HEAT
+    assert hass.states.get(CLIMATE).attributes[ATTR_PRESET_MODE] == "low"
+
+    await hass.services.async_call("switch", "turn_off", {ATTR_ENTITY_ID: HEATING}, blocking=True)
+    assert link.sent[-1] == {"D03102": 0}
+
+    # Device reported as disconnected from the cloud -> unavailable
+    link.on_properties({"connected": False})
+    await hass.async_block_till_done()
+    assert hass.states.get(CLIMATE).state == "unavailable"
+
+    # Pre-signed URL renewed before it expires
+    calls = mock_mxchip_api.call_count
+    for _ in range(11):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert mock_mxchip_api.call_count > calls

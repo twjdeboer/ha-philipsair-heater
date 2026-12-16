@@ -31,31 +31,32 @@ def auto_enable_custom_integrations(enable_custom_integrations: Any) -> None:
 
 
 class FakeLink:
-    """Stand-in for PhilipsMqttLink that records what is sent."""
+    """Stand-in for VersuniLink/ShadowLink that records what is sent."""
 
     instances: list[FakeLink] = []
 
-    def __init__(self, loop, device_mqtt_id, client_id, on_message, on_connection) -> None:
-        self.device_mqtt_id = device_mqtt_id
-        self.client_id = client_id
-        self.on_message = on_message
-        self.on_connection = on_connection
+    def __init__(self, loop, *args) -> None:
+        # VersuniLink(loop, mqtt_id, client_id, on_props, on_conn)
+        # ShadowLink(loop, thing_name, on_props, on_conn)
+        *ids, self.on_properties, self.on_connection = args
+        self.device_mqtt_id = ids[0]
+        self.client_id = ids[1] if len(ids) > 1 else None
         self.connected = False
+        self.connect_args: tuple = ()
         self.sent: list[dict[str, Any]] = []
-        self.requested: list[str] = []
+        self.status_requests = 0
         FakeLink.instances.append(self)
 
-    def connect(self, access_token: str, signature: str, timeout: float = 20.0) -> bool:
+    def connect(self, *args: Any) -> bool:
         self.connected = True
-        self.token = access_token
-        self.signature = signature
+        self.connect_args = args
         return True
 
     def disconnect(self) -> None:
         self.connected = False
 
-    def request_port(self, port: str) -> bool:
-        self.requested.append(port)
+    def request_status(self) -> bool:
+        self.status_requests += 1
         return True
 
     def set_properties(self, properties: dict[str, Any]) -> bool:
@@ -65,9 +66,12 @@ class FakeLink:
 
 @pytest.fixture
 def fake_link() -> Generator[type[FakeLink]]:
-    """Patch the MQTT link."""
+    """Patch both MQTT link types."""
     FakeLink.instances = []
-    with patch("custom_components.philips_air_heater.coordinator.PhilipsMqttLink", FakeLink):
+    with (
+        patch("custom_components.philips_air_heater.coordinator.VersuniLink", FakeLink),
+        patch("custom_components.philips_air_heater.coordinator.ShadowLink", FakeLink),
+    ):
         yield FakeLink
 
 
@@ -85,6 +89,16 @@ def mock_cloud_api() -> Generator[AsyncMock]:
         ),
     ):
         yield sig
+
+
+@pytest.fixture
+def mock_mxchip_api() -> Generator[AsyncMock]:
+    """Patch the MxChip mqttInfo call used by the coordinator."""
+    with patch(
+        "custom_components.philips_air_heater.coordinator.MxChipApi.mqtt_info",
+        AsyncMock(return_value={"host": "wss://example.invalid/mqtt?sig", "client_id": "cid"}),
+    ) as info:
+        yield info
 
 
 @pytest.fixture
@@ -108,10 +122,16 @@ def config_entry() -> MockConfigEntry:
 
 
 def status_message(**props: Any) -> dict[str, Any]:
-    """A message as the device publishes it on from_ncp."""
-    return {
-        "cid": "abcd1234",
-        "type": "response",
-        "cn": "getPort",
-        "data": {"portName": "Status", "properties": props},
-    }
+    """Properties as a link hands them to the coordinator."""
+    return props
+
+
+@pytest.fixture
+def mxchip_entry(config_entry: MockConfigEntry) -> MockConfigEntry:
+    """A heater on the older MxChip cloud."""
+    return MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=config_entry.unique_id,
+        title=config_entry.title,
+        data={**config_entry.data, "backend": "mxchip", "philips_user_id": f"PHILIPS:{USER_ID}"},
+    )

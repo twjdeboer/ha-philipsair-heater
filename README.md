@@ -4,6 +4,10 @@ A Home Assistant custom integration for Philips Air+ **heaters**. It connects
 through the **Philips Air+ cloud**, the same way the Philips Air+ app does, so
 Home Assistant and the heater do **not** need to be on the same network.
 
+Philips runs two Air+ clouds. Newer devices use the Versuni cloud; "v3"
+devices such as the CX5120 use the older MxChip/AWS IoT cloud. The integration
+looks for your devices in both and uses whichever one has your heater.
+
 Supported today: **Philips CX5120** (5000 series 2-in-1 heater/fan). Other Air+
 heaters can be added with one entry in
 [`models.py`](custom_components/philips_air_heater/models.py) (see
@@ -43,10 +47,16 @@ logic works with any heater and any sensor.
 
 ## Installation
 
-### HACS
+### HACS (recommended)
 
-1. HACS → ⋮ → **Custom repositories** → add `https://github.com/twjdeboer/ha-philipsair-heater`, category **Integration**.
-2. Install **Philips Air+ Heater (cloud)** and restart Home Assistant.
+1. In Home Assistant open **HACS** → ⋮ (top right) → **Custom repositories**.
+2. Repository: `https://github.com/twjdeboer/ha-philipsair-heater`, Type: **Integration** → **Add**.
+3. Search HACS for **Philips Air+ Heater (cloud)** → **Download**.
+4. Restart Home Assistant.
+
+HACS shows new versions as updates, so there's no need to copy files by hand.
+
+[![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=twjdeboer&repository=ha-philipsair-heater&category=integration)
 
 ### Manual
 
@@ -159,20 +169,30 @@ Hygrostat setup works with its entities.
 
 ## How it works
 
-1. Login: Philips home.id (SAP CDC/Gigya) emails a one-time code. The session is
-   exchanged for OAuth tokens of the Air+ app client.
-2. REST (`prod.eu-da.iot.versuni.com`): user id, device list, and a signature for MQTT.
-3. MQTT over WebSocket (`ats.prod.eu-da.iot.versuni.com`), authorized by an AWS IoT
-   custom authorizer. Commands go to `da_ctrl/da-<device>/to_ncp` as `setPort`
-   on the `Control` port. The device reports on `da_ctrl/da-<device>/from_ncp`.
+1. **Login:** Philips home.id (SAP CDC/Gigya) emails a one-time code. The
+   session is exchanged for OAuth tokens of the Air+ app client.
+2. **Device discovery** in both clouds:
+   - **Versuni** (`prod.eu-da.iot.versuni.com`): device list and an MQTT
+     signature, using the OAuth access token.
+   - **MxChip** (`www.api.air.philips.com`): device list and pre-signed MQTT
+     URLs. Requests are signed with your Philips account id.
+3. **Control** over MQTT on WebSocket:
+   - **Versuni:** `setPort` commands on the device's `Control` port via
+     `da_ctrl/da-<device>/to_ncp`. The device reports on
+     `da_ctrl/da-<device>/from_ncp`.
+   - **MxChip:** AWS IoT device shadow. Writes go to `state.desired`, and the
+     device answers in `state.reported`. The pre-signed URL expires after about
+     an hour, so the integration reconnects every 50 minutes.
 
-Only the EU cloud region is supported at the moment.
+Only the EU region of the Versuni cloud is queried at the moment.
 
 ## Credits
 
 - [ShorMeneses/philips-airplus-homeassistant](https://github.com/ShorMeneses/philips-airplus-homeassistant)
-  (MIT): Air+ cloud login and MQTT protocol. Its email login is adapted from
+  (MIT): Air+ cloud login and the Versuni MQTT protocol. Its email login is adapted from
   [renaudallard/homeassistant_philips_homeid](https://github.com/renaudallard/homeassistant_philips_homeid).
+- [kwesolowski/node-red-contrib-philips-airplus](https://github.com/kwesolowski/node-red-contrib-philips-airplus)
+  (MIT): MxChip cloud API, request signing and device shadow control.
 - [kongo09/philips-airpurifier-coap](https://github.com/kongo09/philips-airpurifier-coap):
   CX5120 property mapping.
 

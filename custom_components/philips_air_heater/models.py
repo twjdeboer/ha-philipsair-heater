@@ -13,6 +13,7 @@ your device reports.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 PRESET_AUTO = "auto"
 PRESET_HIGH = "high"
@@ -28,6 +29,20 @@ LEVEL_LOW = "low"
 LEVEL_MEDIUM = "medium"
 LEVEL_STRONG = "strong"
 HEATING_LEVELS = [LEVEL_OFF, LEVEL_IDLE, LEVEL_FAN, LEVEL_LOW, LEVEL_MEDIUM, LEVEL_STRONG]
+
+
+def same_value(reported: Any, expected: Any) -> bool:
+    """Compare a reported value with an expected one.
+
+    Values may arrive as numbers or numeric strings depending on the cloud, so
+    ``"3"`` matches ``3``.
+    """
+    if reported == expected:
+        return True
+    try:
+        return int(reported) == int(expected)
+    except (TypeError, ValueError):
+        return False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -61,6 +76,9 @@ class HeaterModel:
 
     # preset name -> properties to write (power on is added automatically)
     presets: dict[str, dict[str, int]]
+    # how to recognise a preset in reported data, when that differs from what
+    # is written (default: the preset's own properties)
+    preset_detect: dict[str, tuple[dict[str, int], ...]] = field(default_factory=dict)
     # presets that heat; the Heating switch is "on" in any of these
     heating_presets: tuple[str, ...]
     default_heating_preset: str
@@ -78,27 +96,39 @@ class HeaterModel:
     error_code: str | None = None
     toggles: tuple[ToggleProperty, ...] = ()
 
+    def is_on(self, data: dict) -> bool:
+        """True if the device reports power on."""
+        return same_value(data.get(self.power), self.power_on)
+
     def preset_for(self, data: dict) -> str | None:
         """Return the preset that matches the reported properties."""
         for name, pattern in self.presets.items():
-            if all(data.get(k) == v for k, v in pattern.items()):
-                return name
+            for candidate in self.preset_detect.get(name, (pattern,)):
+                if all(same_value(data.get(k), v) for k, v in candidate.items()):
+                    return name
         return None
 
     def room_temperature(self, data: dict) -> float | None:
         """Room temperature in °C."""
         raw = data.get(self.temperature)
-        if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        if raw is None or isinstance(raw, bool):
             return None
-        return round(raw / self.temperature_divisor, 1)
+        try:
+            return round(float(raw) / self.temperature_divisor, 1)
+        except (TypeError, ValueError):
+            return None
 
     def level_for(self, data: dict) -> str | None:
         """Normalized heating level."""
-        if data.get(self.power) != self.power_on:
+        if not self.is_on(data):
             return LEVEL_OFF
         if self.heating_level is None:
             return None
-        return self.heating_level_values.get(data.get(self.heating_level))  # type: ignore[arg-type]
+        value = data.get(self.heating_level)
+        for raw, level in self.heating_level_values.items():
+            if same_value(value, raw):
+                return level
+        return None
 
 
 CX5120 = HeaterModel(
@@ -116,6 +146,9 @@ CX5120 = HeaterModel(
         PRESET_LOW: {"D0310A": 3, "D0310C": 66},
         PRESET_VENTILATION: {"D0310A": 1, "D0310C": -127},
     },
+    # Fan only is written as D0310C=-127 (as the local protocol does); the
+    # app's code suggests 127, so recognise any D0310A=1 as fan only.
+    preset_detect={PRESET_VENTILATION: ({"D0310A": 1},)},
     heating_presets=(PRESET_AUTO, PRESET_HIGH, PRESET_LOW),
     default_heating_preset=PRESET_AUTO,
     auto_preset=PRESET_AUTO,

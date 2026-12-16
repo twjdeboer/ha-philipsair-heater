@@ -18,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import PhilipsHeaterConfigEntry, PhilipsHeaterCoordinator
 from .entity import PhilipsHeaterEntity
-from .models import LEVEL_FAN, LEVEL_IDLE, LEVEL_OFF
+from .models import LEVEL_FAN, LEVEL_IDLE, LEVEL_OFF, same_value
 
 
 async def async_setup_entry(
@@ -71,7 +71,10 @@ class PhilipsHeaterClimate(PhilipsHeaterEntity, ClimateEntity):
     def target_temperature(self) -> float | None:
         """Target temperature."""
         value = self._data.get(self._model.target_temp)
-        return float(value) if isinstance(value, (int, float)) else None
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
 
     @property
     def preset_mode(self) -> str | None:
@@ -82,7 +85,7 @@ class PhilipsHeaterClimate(PhilipsHeaterEntity, ClimateEntity):
     def hvac_mode(self) -> HVACMode | None:
         """Current HVAC mode."""
         model = self._model
-        if self._data.get(model.power) != model.power_on:
+        if not model.is_on(self._data):
             return HVACMode.OFF
         preset = self.preset_mode
         if preset is not None and preset == model.auto_preset:
@@ -112,7 +115,7 @@ class PhilipsHeaterClimate(PhilipsHeaterEntity, ClimateEntity):
         value = self._data.get(model.oscillation) if model.oscillation else None
         if value is None:
             return None
-        return SWING_OFF if value == model.oscillation_off else SWING_ON
+        return SWING_OFF if same_value(value, model.oscillation_off) else SWING_ON
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

@@ -7,10 +7,16 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN, CONF_USER_ID
+from .const import CONF_ACCESS_TOKEN, CONF_PHILIPS_USER_ID, CONF_REFRESH_TOKEN, CONF_USER_ID
 from .coordinator import PhilipsHeaterConfigEntry
 
-TO_REDACT = {CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN, CONF_USER_ID, "email"}
+TO_REDACT = {
+    CONF_ACCESS_TOKEN,
+    CONF_REFRESH_TOKEN,
+    CONF_USER_ID,
+    CONF_PHILIPS_USER_ID,
+    "email",
+}
 
 
 async def async_get_config_entry_diagnostics(

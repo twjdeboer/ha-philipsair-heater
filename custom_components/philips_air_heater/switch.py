@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .const import CONF_HEATING_PRESET
 from .coordinator import PhilipsHeaterConfigEntry, PhilipsHeaterCoordinator
 from .entity import PhilipsHeaterEntity
-from .models import ToggleProperty
+from .models import ToggleProperty, same_value
 
 
 async def async_setup_entry(
@@ -46,10 +46,7 @@ class PhilipsHeatingSwitch(PhilipsHeaterEntity, SwitchEntity):
         model = self._model
         if model.power not in self._data:
             return None
-        return (
-            self._data[model.power] == model.power_on
-            and model.preset_for(self._data) in model.heating_presets
-        )
+        return model.is_on(self._data) and model.preset_for(self._data) in model.heating_presets
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn heating on in the preset chosen in the integration options."""
@@ -88,7 +85,7 @@ class PhilipsToggleSwitch(PhilipsHeaterEntity, SwitchEntity):
         value = self._data.get(self._toggle.prop)
         if value is None:
             return None
-        return value != self._toggle.off
+        return not same_value(value, self._toggle.off)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on."""

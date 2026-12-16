@@ -19,7 +19,7 @@ BLUEPRINT = (
 
 async def _setup_blueprint(hass: HomeAssistant, config_entry, fake_link, **extra):
     link = await _setup(hass, config_entry, fake_link)
-    link.on_message(status_message(**OFF_STATUS))
+    link.on_properties(status_message(**OFF_STATUS))
     await hass.async_block_till_done()
 
     dest = Path(hass.config.path("blueprints/automation/philips_air_heater/humidity_heating.yaml"))

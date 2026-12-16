@@ -71,3 +71,61 @@ async def test_device_list(hass: HomeAssistant, aioclient_mock: AiohttpClientMoc
     )
     devices = await PhilipsCloudApi(async_get_clientsession(hass), "at").devices()
     assert [(d.uuid, d.model) for d in devices] == [("u1", "CX5120/11")]
+
+
+async def test_mxchip_api(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:
+    from custom_components.philips_air_heater.api import MxChipApi
+    from custom_components.philips_air_heater.const import (
+        MXCHIP_DEVICE_LIST,
+        MXCHIP_GET_TOKEN,
+        MXCHIP_MQTT_INFO,
+        MXCHIP_SERVER_TIME,
+    )
+
+    ok = {"code": 0, "message": "ok"}
+    aioclient_mock.get(MXCHIP_SERVER_TIME, json={"data": {"timestamp1": 1767670901}, "meta": ok})
+    aioclient_mock.post(MXCHIP_GET_TOKEN, json={"data": {"token": "a.e30.b"}, "meta": ok})
+    aioclient_mock.get(
+        MXCHIP_DEVICE_LIST,
+        json={
+            "data": [
+                {
+                    "device_id": "dev1",
+                    "device_info": {"name": "Heater", "modelid": "CX5120/11"},
+                }
+            ],
+            "meta": ok,
+        },
+    )
+    aioclient_mock.post(
+        MXCHIP_MQTT_INFO,
+        json={
+            "data": {
+                "mqttinfos": [
+                    {"host": "wss://h/mqtt?x", "client_id": "c", "device_id": "dev1"}
+                ]
+            },
+            "meta": ok,
+        },
+    )
+    api = MxChipApi(async_get_clientsession(hass), "abc")
+    assert api.user_id == "PHILIPS:abc"
+    devices = await api.devices()
+    assert [(d.uuid, d.model, d.backend) for d in devices] == [("dev1", "CX5120/11", "mxchip")]
+    info = await api.mqtt_info("dev1")
+    assert info["client_id"] == "c"
+
+    token_call = next(c for c in aioclient_mock.mock_calls if str(c[1]) == MXCHIP_GET_TOKEN)
+    assert token_call[2]["username"] == "PHILIPS:abc"
+    assert token_call[2]["timestamp"] == "1767670901"
+    # token is cached: one getToken call for two requests
+    assert sum(str(c[1]) == MXCHIP_GET_TOKEN for c in aioclient_mock.mock_calls) == 1
+
+
+async def test_mxchip_error_code(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:
+    from custom_components.philips_air_heater.api import MxChipApi, PhilipsCloudError
+    from custom_components.philips_air_heater.const import MXCHIP_SERVER_TIME
+
+    aioclient_mock.get(MXCHIP_SERVER_TIME, json={"meta": {"code": 1, "message": "nope"}})
+    with pytest.raises(PhilipsCloudError):
+        await MxChipApi(async_get_clientsession(hass), "abc").devices()

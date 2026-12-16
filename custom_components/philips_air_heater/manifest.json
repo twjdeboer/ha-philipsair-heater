@@ -1,7 +1,7 @@
 {
   "domain": "philips_air_heater",
   "name": "Philips Air+ Heater (cloud)",
-  "codeowners": [],
+  "codeowners": ["@twjdeboer"],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/twjdeboer/ha-philipsair-heater",
@@ -10,5 +10,5 @@
   "issue_tracker": "https://github.com/twjdeboer/ha-philipsair-heater/issues",
   "loggers": ["custom_components.philips_air_heater", "paho"],
   "requirements": ["paho-mqtt>=2.0.0"],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

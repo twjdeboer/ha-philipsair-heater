@@ -1,0 +1,117 @@
+blueprint:
+  name: Heat to keep humidity down
+  description: >
+    Turns a heater on when relative humidity rises above a target and off
+    again when it has dropped, with an optional room temperature cap and quiet
+    hours. Works with any humidity sensor and any heater exposed as a switch
+    (for example the "Heating" switch of the Philips Air+ Heater integration).
+    For plain humidity control without extra rules, the built-in Generic
+    Hygrostat helper does the same job.
+  domain: automation
+  source_url: https://github.com/twjdeboer/ha-philipsair-heater/blob/main/blueprints/automation/philips_air_heater/humidity_heating.yaml
+  input:
+    humidity_sensor:
+      name: Humidity sensor
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: humidity
+    heater:
+      name: Heater switch
+      selector:
+        entity:
+          filter:
+            - domain: switch
+    target_humidity:
+      name: Target humidity
+      description: Heat while humidity is above this value.
+      default: 65
+      selector:
+        number: { min: 30, max: 90, step: 1, unit_of_measurement: "%" }
+    hysteresis:
+      name: Hysteresis
+      description: Start at target + hysteresis, stop at target - hysteresis.
+      default: 2
+      selector:
+        number: { min: 0, max: 10, step: 0.5, unit_of_measurement: "%" }
+    temperature_sensor:
+      name: Room temperature sensor (optional)
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: temperature
+    max_temperature:
+      name: Maximum room temperature
+      description: Never heat above this temperature (needs a temperature sensor).
+      default: 22
+      selector:
+        number: { min: 10, max: 30, step: 0.5, unit_of_measurement: "°C" }
+    quiet_start:
+      name: Quiet hours start
+      description: No heating between start and end. Set both to the same time to disable.
+      default: "00:00:00"
+      selector:
+        time: {}
+    quiet_end:
+      name: Quiet hours end
+      default: "00:00:00"
+      selector:
+        time: {}
+
+mode: queued
+max_exceeded: silent
+
+variables:
+  heater: !input heater
+  humidity_sensor: !input humidity_sensor
+  temperature_sensor: !input temperature_sensor
+  target: !input target_humidity
+  hyst: !input hysteresis
+  max_temp: !input max_temperature
+  quiet_start: !input quiet_start
+  quiet_end: !input quiet_end
+  humidity: "{{ states(humidity_sensor) | float(none) }}"
+  temperature: >
+    {{ states(temperature_sensor) | float(none) if temperature_sensor else none }}
+  too_warm: "{{ temperature is not none and temperature >= max_temp }}"
+  quiet: >
+    {% set n = now().strftime('%H:%M:%S') %}
+    {{ quiet_start != quiet_end and
+       ((quiet_start <= n < quiet_end) if quiet_start < quiet_end
+        else (n >= quiet_start or n < quiet_end)) }}
+
+triggers:
+  - trigger: state
+    entity_id: !input humidity_sensor
+  - trigger: time_pattern
+    minutes: "/5"
+  - trigger: homeassistant
+    event: start
+
+conditions:
+  - condition: template
+    value_template: "{{ humidity is not none }}"
+
+actions:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ quiet or too_warm or humidity <= target - hyst }}"
+          - condition: template
+            value_template: "{{ is_state(heater, 'on') }}"
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: !input heater
+      - conditions:
+          - condition: template
+            value_template: "{{ not quiet and not too_warm and humidity >= target + hyst }}"
+          - condition: template
+            value_template: "{{ is_state(heater, 'off') }}"
+        sequence:
+          - action: switch.turn_on
+            target:
+              entity_id: !input heater

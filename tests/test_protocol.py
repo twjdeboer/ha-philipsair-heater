@@ -99,7 +99,9 @@ from custom_components.philips_air_heater.mqtt import (  # noqa: E402
 
 
 def test_mxchip_signature_matches_app_capture() -> None:
-    # Values captured from the Air+ app (node-red-contrib-philips-airplus docs)
+    # Published test vector captured from the Air+ app on an Android emulator
+    # (node-red-contrib-philips-airplus, docs/api-reverse-engineered.md). It is
+    # the only check against the real app, so the emulator's install id stays.
     assert (
         mxchip_signature("1767670901", "ahc:id=5790965ee892b099963b9937a45f4510")
         == "1dd7def42a90e33a71b58037273400c73799b379bdeaa298aada4192962103a0"
@@ -119,11 +121,11 @@ def test_cloud_device_from_mxchip_sample() -> None:
     # Shape documented from the app's /enduser/deviceList/ response
     dev = CloudDevice.from_mxchip(
         {
-            "device_id": "99d5086d8f9f11eeb22913de1077e90c",
+            "device_id": "0123456789abcdef0123456789abcdef",
             "device_info": {"name": "Bedroom", "modelid": "CX5120/11", "type": "Apollo"},
         }
     )
-    assert dev.uuid == "99d5086d8f9f11eeb22913de1077e90c"
+    assert dev.uuid == "0123456789abcdef0123456789abcdef"
     assert dev.name == "Bedroom"
     assert dev.model == "CX5120/11"
     assert dev.backend == "mxchip"
